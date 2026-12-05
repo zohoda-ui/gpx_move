@@ -1003,6 +1003,7 @@ function updateSimulationFrame(progress, cameraMode) {
 // ---------------- VIDEO RECORDING ENGINE (WITH GRAPH COMPOSITING) ----------------
 
 let mediaRecorder = null;
+let activeMediaStream = null;
 let videoEncoder = null;
 let mp4Muxer = null;
 let recordedChunks = [];
@@ -1284,242 +1285,720 @@ function drawRouteStatsOverlayOnComposite(ctx, mapW, mapH, progress) {
   ctx.restore();
 }
 
-async function startRecordingFlow() {
-  if (isPlaying) stopAnimation();
-  
-  isRecording = true;
-  abortRecording = false;
-  
-  previewBtn.disabled = true;
-  recordBtn.disabled = true;
-  
-  const durationSec = parseInt(durationInput.value, 10);
-  const [rawWidth, rawHeight] = resolutionSelect.value.split('x').map(num => parseInt(num, 10));
-  // H.264 하드웨어 가속 인코딩 호환성을 위해 가로, 세로 해상도를 16의 배수로 강제 올림 조정
-  const width = Math.ceil(rawWidth / 16) * 16;
-  const height = Math.ceil(rawHeight / 16) * 16;
-  const cameraMode = document.querySelector('input[name="camera-mode"]:checked').value;
-  
-  renderingOverlay.classList.remove('hidden');
-  progressBarFill.style.width = '0%';
-  progressText.textContent = '0';
-  
-  // Apply resolution size to viewport
-  mapViewport.classList.add('recording-mode');
-  mapViewport.style.width = `${width}px`;
-  mapViewport.style.height = `${height}px`;
-  
-  const scaleX = (window.innerWidth - 80) / width;
-  const scaleY = (window.innerHeight - 80) / height;
-  const scale = Math.min(1, scaleX, scaleY);
-  
-  if (scale < 1) {
-    mapViewport.style.transform = `translate(-50%, -50%) scale(${scale})`;
-    mapViewport.style.transformOrigin = 'center center';
-    mapViewport.style.position = 'fixed';
-    mapViewport.style.top = '50%';
-    mapViewport.style.left = '50%';
-  } else {
-    mapViewport.style.transform = 'none';
-    mapViewport.style.position = 'absolute';
-    mapViewport.style.top = '0';
-    mapViewport.style.left = '0';
+class RecordingError extends Error {
+  constructor(code, userMessage, cause = null) {
+    super(userMessage);
+    this.name = 'RecordingError';
+    this.code = code;
+    this.userMessage = userMessage;
+    this.cause = cause;
   }
-  
-  map.resize();
-  
-  // Hide native HTML elevation overlay during recording, since it will be drawn to composite canvas instead
-  hudElevationWrapper.classList.add('hidden');
-  
-  await new Promise(resolve => setTimeout(resolve, 800));
+}
 
-  // Create or resize composite canvas
-  compositeCanvas = document.createElement('canvas');
-  compositeCanvas.width = width;
-  compositeCanvas.height = height;
-  compositeCanvas.style.position = 'fixed';
-  compositeCanvas.style.left = '-9999px';
-  compositeCanvas.style.top = '-9999px';
-  compositeCanvas.style.pointerEvents = 'none';
-  document.body.appendChild(compositeCanvas);
-  compositeCtx = compositeCanvas.getContext('2d');
+function checkWebCodecsSupport() {
+  const hasVideoEncoder =
+    typeof window.VideoEncoder === 'function' &&
+    typeof window.VideoEncoder.isConfigSupported === 'function';
+  const hasVideoFrame = typeof window.VideoFrame === 'function';
+  const hasMp4Muxer =
+    typeof window.Mp4Muxer !== 'undefined' &&
+    typeof window.Mp4Muxer.Muxer === 'function' &&
+    typeof window.Mp4Muxer.ArrayBufferTarget === 'function';
 
-  // Set 60 FPS as requested
-  const fps = 60;
+  return {
+    supported: hasVideoEncoder && hasVideoFrame && hasMp4Muxer,
+    hasVideoEncoder,
+    hasVideoFrame,
+    hasMp4Muxer
+  };
+}
 
-  // Update UI Message with current FPS info
-  const msgEl = document.querySelector('.rendering-message');
-  msgEl.textContent = `지도를 가리거나 크기를 조절하지 마세요. (60 FPS)`;
+function checkMediaRecorderSupport() {
+  const hasMediaRecorder = typeof window.MediaRecorder === 'function';
+  const hasCaptureStream =
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof HTMLCanvasElement.prototype.captureStream === 'function';
 
-  const useWebCodecs = typeof window.VideoEncoder !== 'undefined' && typeof window.Mp4Muxer !== 'undefined';
+  return {
+    supported: hasMediaRecorder && hasCaptureStream,
+    hasMediaRecorder,
+    hasCaptureStream
+  };
+}
 
-  function setupMediaRecorderFallback() {
-    let options = { mimeType: 'video/webm;codecs=vp9' };
-    if (!MediaRecorder.isTypeSupported(options.mimeType)) {
-      options = { mimeType: 'video/webm;codecs=vp8' };
-      if (!MediaRecorder.isTypeSupported(options.mimeType)) {
-        options = { mimeType: 'video/webm' };
-        if (!MediaRecorder.isTypeSupported(options.mimeType)) {
-          options = { mimeType: 'video/mp4' };
-        }
+function selectSupportedMediaRecorderMimeType() {
+  if (typeof window.MediaRecorder !== 'function') return null;
+  if (typeof window.MediaRecorder.isTypeSupported !== 'function') return null;
+
+  const candidateMimeTypes = [
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4'
+  ];
+
+  for (const mimeType of candidateMimeTypes) {
+    try {
+      if (window.MediaRecorder.isTypeSupported(mimeType)) {
+        return mimeType;
       }
+    } catch (e) {
+      // Ignore unsupported probe error and check next MIME type
+    }
+  }
+  return null;
+}
+
+function resolveVideoFormatFromMime(mimeType) {
+  const rawMime = typeof mimeType === 'string' ? mimeType.trim() : '';
+  const lower = rawMime.toLowerCase();
+
+  if (lower.includes('mp4')) {
+    return {
+      mimeType: rawMime || 'video/mp4',
+      extension: 'mp4',
+      container: 'mp4'
+    };
+  }
+  if (lower.includes('webm')) {
+    return {
+      mimeType: rawMime || 'video/webm',
+      extension: 'webm',
+      container: 'webm'
+    };
+  }
+  return {
+    mimeType: rawMime || 'video/webm',
+    extension: 'webm',
+    container: 'unknown'
+  };
+}
+
+function hasMp4FtypSignature(bytes) {
+  return (
+    bytes.length >= 8 &&
+    bytes[4] === 0x66 && // 'f'
+    bytes[5] === 0x74 && // 't'
+    bytes[6] === 0x79 && // 'y'
+    bytes[7] === 0x70    // 'p'
+  );
+}
+
+function hasWebmEbmlSignature(bytes) {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  );
+}
+
+async function validateVideoBlob(blob, expectedContainer) {
+  if (!blob || !(blob instanceof Blob)) {
+    throw new RecordingError('FILE_CREATION_FAILED', '파일 생성 실패: 비디오 데이터(Blob)를 생성하지 못했습니다.');
+  }
+  if (blob.size <= 0) {
+    throw new RecordingError('FILE_CREATION_FAILED', '파일 생성 실패: 생성된 비디오 파일 크기가 0바이트입니다.');
+  }
+
+  const headerBuffer = await blob.slice(0, 12).arrayBuffer();
+  const headerBytes = new Uint8Array(headerBuffer);
+
+  if (expectedContainer === 'mp4' && !hasMp4FtypSignature(headerBytes)) {
+    throw new RecordingError(
+      'FILE_CREATION_FAILED',
+      '파일 생성 실패: 출력된 데이터가 올바른 MP4 컨테이너 형식이 아닙니다.'
+    );
+  }
+  if (expectedContainer === 'webm' && !hasWebmEbmlSignature(headerBytes)) {
+    throw new RecordingError(
+      'FILE_CREATION_FAILED',
+      '파일 생성 실패: 출력된 데이터가 올바른 WebM 컨테이너 형식이 아닙니다.'
+    );
+  }
+}
+
+function triggerBlobDownload(blob, filename) {
+  if (!blob || blob.size <= 0) {
+    throw new RecordingError('FILE_CREATION_FAILED', '파일 생성 실패: 다운로드할 비디오 파일 크기가 0바이트입니다.');
+  }
+
+  let url = null;
+  let a = null;
+  try {
+    url = URL.createObjectURL(blob);
+    a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+  } catch (err) {
+    if (a && a.parentNode) {
+      a.parentNode.removeChild(a);
+    }
+    if (url) {
+      window.URL.revokeObjectURL(url);
+    }
+    throw new RecordingError(
+      'DOWNLOAD_FAILED',
+      `파일 다운로드 실패: 비디오 파일 다운로드를 시작하지 못했습니다. (${err.message || err})`,
+      err
+    );
+  }
+
+  // Keep link and Object URL alive long enough for large video downloads to complete
+  setTimeout(() => {
+    try {
+      if (a && a.parentNode) {
+        a.parentNode.removeChild(a);
+      }
+    } catch (e) {}
+    try {
+      if (url) {
+        window.URL.revokeObjectURL(url);
+      }
+    } catch (e) {}
+  }, 10000);
+}
+
+function stopActiveMediaStream() {
+  if (activeMediaStream) {
+    try {
+      activeMediaStream.getTracks().forEach(track => {
+        try {
+          track.stop();
+        } catch (e) {}
+      });
+    } catch (e) {}
+    activeMediaStream = null;
+  }
+}
+
+function closeActiveWebCodecsResources() {
+  if (videoEncoder) {
+    try {
+      if (videoEncoder.state !== 'closed') {
+        videoEncoder.close();
+      }
+    } catch (e) {}
+    videoEncoder = null;
+  }
+  mp4Muxer = null;
+}
+
+async function selectSupportedWebCodecsConfig(width, height, fps) {
+  const candidateCodecs = [
+    'avc1.64002a', // H.264 High Profile, Level 4.2 (1080p60)
+    'avc1.4d402a', // H.264 Main Profile, Level 4.2 (1080p60)
+    'avc1.42e02a', // H.264 Baseline Profile, Level 4.2
+    'avc1.640032', // H.264 High Profile, Level 5.0
+    'avc1.640028', // H.264 High Profile, Level 4.0
+    'avc1.4d401f', // H.264 Main Profile, Level 3.1
+    'avc1.42e01f', // H.264 Baseline Profile, Level 3.1
+    'avc1.64001f', // H.264 High Profile, Level 3.1
+    'avc1.4d001f', // H.264 Main Profile, Level 3.1 (Alt)
+    'avc1.42001e'  // H.264 Constrained Baseline, Level 3.0
+  ];
+
+  for (const codec of candidateCodecs) {
+    const config = {
+      codec,
+      width,
+      height,
+      bitrate: 5_000_000,
+      framerate: fps
+    };
+    try {
+      const support = await VideoEncoder.isConfigSupported(config);
+      if (support && support.supported) {
+        return config;
+      }
+    } catch (e) {
+      // Ignore and probe next codec
+    }
+  }
+
+  throw new RecordingError(
+    'UNSUPPORTED_CODEC',
+    '비디오 코덱 미지원: 브라우저에서 지원하는 H.264 비디오 코덱을 찾을 수 없습니다.'
+  );
+}
+
+async function recordWithWebCodecs(durationSec, cameraMode, width, height, fps) {
+  const encoderConfig = await selectSupportedWebCodecsConfig(width, height, fps);
+  const frameDurationUs = Math.round(1_000_000 / fps);
+  let encoderRuntimeError = null;
+  let encodedChunkCount = 0;
+
+  try {
+    mp4Muxer = new Mp4Muxer.Muxer({
+      target: new Mp4Muxer.ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width: width,
+        height: height
+      },
+      fastStart: 'in-memory'
+    });
+
+    videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => {
+        if (encoderRuntimeError || !mp4Muxer) return;
+        try {
+          const hasValidDuration =
+            typeof chunk.duration === 'number' &&
+            Number.isFinite(chunk.duration) &&
+            chunk.duration >= 0;
+
+          if (hasValidDuration) {
+            mp4Muxer.addVideoChunk(chunk, meta);
+          } else {
+            const chunkData = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(chunkData);
+            mp4Muxer.addVideoChunkRaw(
+              chunkData,
+              chunk.type,
+              chunk.timestamp,
+              frameDurationUs,
+              meta
+            );
+          }
+          encodedChunkCount++;
+        } catch (muxErr) {
+          console.error('[WebCodecs] Muxer addVideoChunk error:', muxErr);
+          encoderRuntimeError = muxErr;
+        }
+      },
+      error: (err) => {
+        console.error('[WebCodecs] VideoEncoder error:', err);
+        encoderRuntimeError = err;
+      }
+    });
+
+    videoEncoder.configure(encoderConfig);
+
+    await runDeterministicRecordingLoop(durationSec, cameraMode, width, height, fps, {
+      useWebCodecs: true,
+      frameDurationUs,
+      shouldStop: () => Boolean(encoderRuntimeError),
+      onEncodeError: (err) => {
+        encoderRuntimeError = err;
+      }
+    });
+
+    if (abortRecording) {
+      return null;
     }
 
-    let stream;
-    try {
-      stream = compositeCanvas.captureStream(fps);
-    } catch (err) {
-      console.error("Stream capture failed: ", err);
-      alert("Canvas 캡처를 지원하지 않는 브라우저이거나 보안 문제가 발생했습니다.");
-      stopRecordingFlowCleanUp();
+    if (encoderRuntimeError) {
+      throw new RecordingError(
+        'MP4_ENCODE_FAILED',
+        `MP4 인코딩 실패: ${encoderRuntimeError.message || encoderRuntimeError}`,
+        encoderRuntimeError
+      );
+    }
+
+    if (!videoEncoder || videoEncoder.state === 'closed') {
+      throw new RecordingError(
+        'MP4_ENCODE_FAILED',
+        'MP4 인코딩 실패: 인코더가 완료 전에 종료되었습니다.'
+      );
+    }
+
+    await videoEncoder.flush();
+
+    if (abortRecording) {
+      return null;
+    }
+
+    if (encoderRuntimeError) {
+      throw new RecordingError(
+        'MP4_ENCODE_FAILED',
+        `MP4 인코딩 실패: ${encoderRuntimeError.message || encoderRuntimeError}`,
+        encoderRuntimeError
+      );
+    }
+
+    if (encodedChunkCount === 0) {
+      throw new RecordingError(
+        'MP4_ENCODE_FAILED',
+        'MP4 인코딩 실패: 인코딩된 비디오 프레임이 생성되지 않았습니다.'
+      );
+    }
+
+    videoEncoder.close();
+    videoEncoder = null;
+
+    mp4Muxer.finalize();
+
+    const buffer = mp4Muxer.target && mp4Muxer.target.buffer;
+    if (!buffer || buffer.byteLength <= 0) {
+      throw new RecordingError(
+        'FILE_CREATION_FAILED',
+        '파일 생성 실패: MP4 출력 버퍼가 비어 있습니다.'
+      );
+    }
+
+    const blob = new Blob([buffer], { type: 'video/mp4' });
+    await validateVideoBlob(blob, 'mp4');
+
+    return {
+      blob,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
+      codec: encoderConfig.codec
+    };
+  } catch (err) {
+    if (err instanceof RecordingError) {
+      throw err;
+    }
+    throw new RecordingError(
+      'MP4_ENCODE_FAILED',
+      `MP4 인코딩 실패: ${err.message || err}`,
+      err
+    );
+  } finally {
+    closeActiveWebCodecsResources();
+  }
+}
+
+async function recordWithMediaRecorder(durationSec, cameraMode, width, height, fps) {
+  const support = checkMediaRecorderSupport();
+  if (!support.supported) {
+    throw new RecordingError(
+      'UNSUPPORTED_BROWSER',
+      '브라우저 녹화 기능 미지원: 현재 브라우저는 MediaRecorder 또는 Canvas 스트림 캡처를 지원하지 않습니다.'
+    );
+  }
+
+  const selectedMimeType = selectSupportedMediaRecorderMimeType();
+  if (typeof MediaRecorder.isTypeSupported === 'function' && !selectedMimeType) {
+    throw new RecordingError(
+      'UNSUPPORTED_CODEC',
+      '비디오 코덱 미지원: 브라우저 MediaRecorder가 지원하는 비디오 형식을 찾을 수 없습니다.'
+    );
+  }
+
+  try {
+    activeMediaStream = compositeCanvas.captureStream(fps);
+  } catch (err) {
+    console.error('[MediaRecorder] Canvas captureStream failed:', err);
+    throw new RecordingError(
+      'UNSUPPORTED_BROWSER',
+      '브라우저 녹화 기능 미지원: Canvas 스트림 캡처에 실패했습니다.',
+      err
+    );
+  }
+
+  recordedChunks = [];
+  let recorderRuntimeError = null;
+
+  try {
+    if (selectedMimeType) {
+      try {
+        mediaRecorder = new MediaRecorder(activeMediaStream, {
+          mimeType: selectedMimeType,
+          videoBitsPerSecond: 5_000_000
+        });
+      } catch (e) {
+        mediaRecorder = new MediaRecorder(activeMediaStream, { mimeType: selectedMimeType });
+      }
+    } else {
+      mediaRecorder = new MediaRecorder(activeMediaStream);
+    }
+  } catch (err) {
+    stopActiveMediaStream();
+    console.error('[MediaRecorder] Constructor failed:', err);
+    throw new RecordingError(
+      'UNSUPPORTED_CODEC',
+      `비디오 코덱 미지원: MediaRecorder 초기화에 실패했습니다. (${err.message || err})`,
+      err
+    );
+  }
+
+  let resolveStop;
+  let rejectStop;
+  const stopPromise = new Promise((resolve, reject) => {
+    resolveStop = resolve;
+    rejectStop = reject;
+  });
+
+  mediaRecorder.onerror = (event) => {
+    const err = event && event.error ? event.error : new Error('알 수 없는 MediaRecorder 오류');
+    console.error('[MediaRecorder] Runtime error:', err);
+    recorderRuntimeError = err;
+    rejectStop(err);
+  };
+
+  mediaRecorder.ondataavailable = (event) => {
+    if (event.data && event.data.size > 0) {
+      recordedChunks.push(event.data);
+    }
+  };
+
+  mediaRecorder.onstop = () => {
+    resolveStop();
+  };
+
+  try {
+    mediaRecorder.start(250);
+
+    await runDeterministicRecordingLoop(durationSec, cameraMode, width, height, fps, {
+      useWebCodecs: false,
+      frameDurationUs: Math.round(1_000_000 / fps),
+      shouldStop: () => Boolean(recorderRuntimeError)
+    });
+
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+    }
+
+    await stopPromise;
+
+    if (abortRecording) {
+      recordedChunks = [];
+      return null;
+    }
+
+    if (recorderRuntimeError) {
+      throw new RecordingError(
+        'FILE_CREATION_FAILED',
+        `파일 생성 실패: 녹화 중 오류가 발생했습니다. (${recorderRuntimeError.message || recorderRuntimeError})`,
+        recorderRuntimeError
+      );
+    }
+
+    if (recordedChunks.length === 0) {
+      throw new RecordingError(
+        'FILE_CREATION_FAILED',
+        '파일 생성 실패: 녹화된 비디오 데이터가 없습니다.'
+      );
+    }
+
+    const actualMimeType =
+      (mediaRecorder && mediaRecorder.mimeType) ||
+      (recordedChunks[0] && recordedChunks[0].type) ||
+      selectedMimeType ||
+      'video/webm';
+
+    const formatInfo = resolveVideoFormatFromMime(actualMimeType);
+    const blob = new Blob(recordedChunks, { type: formatInfo.mimeType });
+    await validateVideoBlob(blob, formatInfo.container);
+
+    return {
+      blob,
+      mimeType: blob.type || formatInfo.mimeType,
+      extension: formatInfo.extension,
+      codec: actualMimeType
+    };
+  } catch (err) {
+    if (err instanceof RecordingError) {
+      throw err;
+    }
+    throw new RecordingError(
+      'FILE_CREATION_FAILED',
+      `파일 생성 실패: ${err.message || err}`,
+      err
+    );
+  } finally {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try {
+        mediaRecorder.stop();
+      } catch (e) {}
+    }
+    mediaRecorder = null;
+    recordedChunks = [];
+    stopActiveMediaStream();
+  }
+}
+
+async function startRecordingFlow() {
+  if (isRecording) return;
+  if (isPlaying) stopAnimation();
+
+  const webCodecsSupport = checkWebCodecsSupport();
+  const mediaRecorderSupport = checkMediaRecorderSupport();
+
+  if (!webCodecsSupport.supported && !mediaRecorderSupport.supported) {
+    alert(
+      '브라우저 녹화 기능 미지원: 현재 브라우저는 비디오 녹화(WebCodecs 및 MediaRecorder)를 지원하지 않습니다. 최신 Chrome 또는 Edge 브라우저를 사용해 주세요.'
+    );
+    return;
+  }
+
+  isRecording = true;
+  abortRecording = false;
+
+  previewBtn.disabled = true;
+  recordBtn.disabled = true;
+
+  try {
+    const durationSec = parseInt(durationInput.value, 10);
+    const [rawWidth, rawHeight] = resolutionSelect.value.split('x').map(num => parseInt(num, 10));
+    // H.264 하드웨어 가속 인코딩 호환성을 위해 가로, 세로 해상도를 16의 배수로 강제 올림 조정
+    const width = Math.ceil(rawWidth / 16) * 16;
+    const height = Math.ceil(rawHeight / 16) * 16;
+    const cameraMode = document.querySelector('input[name="camera-mode"]:checked').value;
+
+    renderingOverlay.classList.remove('hidden');
+    progressBarFill.style.width = '0%';
+    progressText.textContent = '0';
+
+    // Apply resolution size to viewport
+    mapViewport.classList.add('recording-mode');
+    mapViewport.style.width = `${width}px`;
+    mapViewport.style.height = `${height}px`;
+
+    const scaleX = (window.innerWidth - 80) / width;
+    const scaleY = (window.innerHeight - 80) / height;
+    const scale = Math.min(1, scaleX, scaleY);
+
+    if (scale < 1) {
+      mapViewport.style.transform = `translate(-50%, -50%) scale(${scale})`;
+      mapViewport.style.transformOrigin = 'center center';
+      mapViewport.style.position = 'fixed';
+      mapViewport.style.top = '50%';
+      mapViewport.style.left = '50%';
+    } else {
+      mapViewport.style.transform = 'none';
+      mapViewport.style.position = 'absolute';
+      mapViewport.style.top = '0';
+      mapViewport.style.left = '0';
+    }
+
+    map.resize();
+
+    // Hide native HTML elevation overlay during recording, since it will be drawn to composite canvas instead
+    hudElevationWrapper.classList.add('hidden');
+
+    await new Promise(resolve => setTimeout(resolve, 800));
+    if (abortRecording) return;
+
+    // Create or resize composite canvas
+    compositeCanvas = document.createElement('canvas');
+    compositeCanvas.width = width;
+    compositeCanvas.height = height;
+    compositeCanvas.style.position = 'fixed';
+    compositeCanvas.style.left = '-9999px';
+    compositeCanvas.style.top = '-9999px';
+    compositeCanvas.style.pointerEvents = 'none';
+    document.body.appendChild(compositeCanvas);
+    compositeCtx = compositeCanvas.getContext('2d');
+
+    if (!compositeCtx) {
+      throw new RecordingError(
+        'UNSUPPORTED_BROWSER',
+        '브라우저 녹화 기능 미지원: 2D 합성 캔버스 컨텍스트를 생성하지 못했습니다.'
+      );
+    }
+
+    // Set 60 FPS as requested
+    const fps = 60;
+
+    // Update UI Message with current FPS info
+    const msgEl = document.querySelector('.rendering-message');
+    if (msgEl) {
+      msgEl.textContent = `지도를 가리거나 크기를 조절하지 마세요. (60 FPS)`;
+    }
+
+    const forceMediaRecorder =
+      new URLSearchParams(window.location.search).get('exportMode') === 'mediarecorder';
+
+    let exportResult = null;
+    let usedWebmFallback = false;
+
+    if (webCodecsSupport.supported && !forceMediaRecorder) {
+      try {
+        exportResult = await recordWithWebCodecs(durationSec, cameraMode, width, height, fps);
+      } catch (webCodecsErr) {
+        console.error('[GPX Recording] WebCodecs MP4 export failed:', webCodecsErr);
+
+        if (abortRecording) return;
+
+        if (mediaRecorderSupport.supported) {
+          usedWebmFallback = true;
+          progressBarFill.style.width = '0%';
+          progressText.textContent = '0';
+          if (msgEl) {
+            msgEl.textContent = 'MP4 인코딩을 사용할 수 없어 WebM 형식으로 처음부터 다시 녹화합니다... (60 FPS)';
+          }
+          exportResult = await recordWithMediaRecorder(durationSec, cameraMode, width, height, fps);
+        } else {
+          throw webCodecsErr;
+        }
+      }
+    } else {
+      usedWebmFallback = true;
+      if (msgEl) {
+        msgEl.textContent = 'WebM 형식으로 비디오를 녹화 중입니다... (60 FPS)';
+      }
+      exportResult = await recordWithMediaRecorder(durationSec, cameraMode, width, height, fps);
+    }
+
+    if (abortRecording || !exportResult) {
       return;
     }
 
-    recordedChunks = [];
-    try {
-      mediaRecorder = new MediaRecorder(stream, options);
-    } catch (e) {
-      mediaRecorder = new MediaRecorder(stream);
+    const filename = `gpx_motion_recording.${exportResult.extension}`;
+    triggerBlobDownload(exportResult.blob, filename);
+
+    console.log('[GPX Recording] Export completed:', {
+      filename,
+      mimeType: exportResult.mimeType,
+      codec: exportResult.codec,
+      sizeBytes: exportResult.blob.size,
+      usedWebmFallback
+    });
+
+    if (usedWebmFallback && exportResult.extension === 'webm') {
+      alert(
+        'WebM 대체 저장 완료: MP4 인코딩을 사용할 수 없거나 대체 녹화 모드로 실행되어 WebM(.webm) 파일로 저장되었습니다.'
+      );
     }
-
-    mediaRecorder.onerror = (event) => {
-      console.error("MediaRecorder Error:", event.error);
-      alert("녹화 중 오류가 발생했습니다: " + (event.error ? event.error.message : "알 수 없는 오류"));
-      stopRecordingFlowCleanUp();
-    };
-
-    mediaRecorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
-        recordedChunks.push(event.data);
-      }
-    };
-
-    mediaRecorder.onstop = () => {
-      if (abortRecording) {
-        recordedChunks = [];
-        return;
-      }
-      
-      const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      
-      a.href = url;
-      a.download = `gpx_motion_recording.mp4`; // Always save as mp4 extension
-      document.body.appendChild(a);
-      a.click();
-      
-      setTimeout(() => {
-        document.body.removeChild(a);
-        window.URL.revokeObjectURL(url);
-      }, 100);
-
-      stopRecordingFlowCleanUp();
-    };
-
-    mediaRecorder.start();
-  }
-
-  let actualUseWebCodecs = useWebCodecs;
-
-  if (useWebCodecs) {
-    try {
-      // WebCodecs configuration verification
-      const candidateCodecs = [
-        'avc1.4d401f', // H.264 Main Profile, Level 3.1
-        'avc1.42e01f', // H.264 Baseline Profile, Level 3.1
-        'avc1.64001f', // H.264 High Profile, Level 3.1
-        'avc1.4d001f', // H.264 Main Profile, Level 3.1 (Alt)
-        'avc1.42001e', // H.264 Constrained Baseline, Level 3.0
-        'avc1.640028'  // H.264 High Profile, Level 4.0
-      ];
-
-      let selectedCodec = null;
-      
-      // Async helper to find best supported codec
-      async function configureEncoder() {
-        for (const codec of candidateCodecs) {
-          try {
-            const support = await VideoEncoder.isConfigSupported({
-              codec: codec,
-              width: width,
-              height: height,
-              bitrate: 5_000_000,
-              framerate: fps
-            });
-            if (support.supported) {
-              selectedCodec = codec;
-              break;
-            }
-          } catch (e) {
-            // ignore and try next
-          }
-        }
-
-        if (!selectedCodec) {
-          throw new Error("브라우저에서 지원하는 적절한 H.264 비디오 코덱을 찾을 수 없습니다.");
-        }
-
-        mp4Muxer = new Mp4Muxer.Muxer({
-          target: new Mp4Muxer.ArrayBufferTarget(),
-          video: {
-            codec: 'avc',
-            width: width,
-            height: height
-          },
-          fastStart: 'in-memory'
-        });
-
-        videoEncoder = new VideoEncoder({
-          output: (chunk, meta) => {
-            if (mp4Muxer) mp4Muxer.addVideoChunk(chunk, meta);
-          },
-          error: e => {
-            console.error("WebCodecs Encoder Error:", e);
-            alert(`비디오 인코딩 중 에러가 발생했습니다: ${e.message || e}`);
-            abortRecording = true;
-            stopRecordingFlowCleanUp();
-          }
-        });
-
-        videoEncoder.configure({
-          codec: selectedCodec,
-          width: width,
-          height: height,
-          bitrate: 5_000_000,
-          framerate: fps
-        });
-      }
-
-      await configureEncoder();
-    } catch (err) {
-      console.error("WebCodecs initialization failed, falling back to MediaRecorder:", err);
-      actualUseWebCodecs = false;
-      setupMediaRecorderFallback();
+  } catch (err) {
+    if (abortRecording) {
+      console.log('[GPX Recording] 사용자에 의해 녹화가 취소되었습니다.');
+      return;
     }
-  } else {
-    setupMediaRecorderFallback();
+    console.error('[GPX Recording] Export failed:', err);
+    const message =
+      err instanceof RecordingError
+        ? err.userMessage
+        : `파일 생성 실패: 비디오 생성 중 예기치 않은 오류가 발생했습니다. (${err.message || err})`;
+    alert(message);
+  } finally {
+    stopRecordingFlowCleanUp();
   }
-
-  runDeterministicRecordingLoop(durationSec, cameraMode, width, height, fps, actualUseWebCodecs);
 }
 
-async function runDeterministicRecordingLoop(durationSec, cameraMode, mapW, mapH, fps, useWebCodecs) {
+async function runDeterministicRecordingLoop(durationSec, cameraMode, mapW, mapH, fps, optionsOrUseWebCodecs) {
+  const options =
+    typeof optionsOrUseWebCodecs === 'object' && optionsOrUseWebCodecs !== null
+      ? optionsOrUseWebCodecs
+      : { useWebCodecs: Boolean(optionsOrUseWebCodecs) };
+  const useWebCodecs = Boolean(options.useWebCodecs);
+  const frameDurationUs = options.frameDurationUs || Math.round(1_000_000 / fps);
+  const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : () => false;
+  const onEncodeError = typeof options.onEncodeError === 'function' ? options.onEncodeError : null;
+
   const totalFrames = durationSec * fps;
   let currentFrame = 0;
 
   const startPt = gpxData.points[0];
   const initialBearing = calculateBearing(startPt.lat, startPt.lon, gpxData.points[1].lat, gpxData.points[1].lon);
-  
+
   const targetPitch = (cameraMode === 'chase-rot' || cameraMode === 'chase-fixed') ? 55 : 0;
   const targetBearing = cameraMode === 'chase-rot' ? initialBearing : 0;
-  
+
   lastBearing = null; // Reset bearing smoothing
 
   const canvas = map.getCanvas();
   const isVertical = canvas.height > canvas.width;
-  const targetZoom = (cameraMode === 'chase-rot' || cameraMode === 'chase-fixed') 
-    ? (isVertical ? 13.5 : 14.5) 
+  const targetZoom = (cameraMode === 'chase-rot' || cameraMode === 'chase-fixed')
+    ? (isVertical ? 13.5 : 14.5)
     : (isVertical ? 11.5 : 13);
 
   map.jumpTo({
@@ -1531,44 +2010,57 @@ async function runDeterministicRecordingLoop(durationSec, cameraMode, mapW, mapH
 
   await waitForMapStyleAndTiles();
 
-  while (currentFrame <= totalFrames && !abortRecording) {
+  while (currentFrame <= totalFrames && !abortRecording && !shouldStop()) {
     const progress = currentFrame / totalFrames;
-    
+
     // Update map simulation
     updateSimulationFrame(progress, cameraMode);
-    
+
     // Wait for map renderer to completely finish loading tiles for this frame
     await waitForMapStyleAndTiles();
-    
+
+    if (abortRecording || shouldStop()) break;
+
     // Composite Frame:
     // 1. Draw Map WebGL Canvas
     compositeCtx.drawImage(map.getCanvas(), 0, 0, mapW, mapH);
-    
+
     // 2. Draw Elevation Profile overlay on top
     drawElevationChartOnComposite(compositeCtx, mapW, mapH, progress);
-    
+
     // 3. Draw Route Stats HUD overlay on top
     drawRouteStatsOverlayOnComposite(compositeCtx, mapW, mapH, progress);
-    
+
     if (useWebCodecs && videoEncoder) {
+      let frame = null;
       try {
-        const timestampUs = Math.round((currentFrame / fps) * 1000000);
-        const frame = new VideoFrame(compositeCanvas, { timestamp: timestampUs });
+        const timestampUs = Math.round((currentFrame / fps) * 1_000_000);
+        frame = new VideoFrame(compositeCanvas, {
+          timestamp: timestampUs,
+          duration: frameDurationUs
+        });
         const keyFrame = currentFrame % (fps * 2) === 0;
         videoEncoder.encode(frame, { keyFrame });
-        frame.close();
       } catch (err) {
-        console.error("Frame encode error: ", err);
+        console.error('[WebCodecs] Frame encode error:', err);
+        if (onEncodeError) onEncodeError(err);
+        break;
+      } finally {
+        if (frame) {
+          try {
+            frame.close();
+          } catch (e) {}
+        }
       }
     }
-    
+
     // Update UI Progress bar
     const pct = Math.round(progress * 100);
     progressBarFill.style.width = `${pct}%`;
     progressText.textContent = pct;
 
     currentFrame++;
-    
+
     // Control queue size to prevent browser freeze and optimize speed
     if (useWebCodecs && videoEncoder) {
       if (videoEncoder.encodeQueueSize > 12) {
@@ -1579,43 +2071,6 @@ async function runDeterministicRecordingLoop(durationSec, cameraMode, mapW, mapH
     } else {
       // MediaRecorder 폴백 모드 시 실시간 속도에 맞추어 딜레이 적용 (예: 60fps -> 프레임당 약 16.6ms 대기)
       await new Promise(r => setTimeout(r, 1000 / fps));
-    }
-  }
-
-  if (useWebCodecs && videoEncoder) {
-    try {
-      await videoEncoder.flush();
-      videoEncoder.close();
-      videoEncoder = null;
-      
-      mp4Muxer.finalize();
-      
-      if (!abortRecording) {
-        const { buffer } = mp4Muxer.target;
-        const blob = new Blob([buffer], { type: 'video/mp4' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `gpx_motion_recording.mp4`;
-        document.body.appendChild(a);
-        a.click();
-        
-        setTimeout(() => {
-          document.body.removeChild(a);
-          window.URL.revokeObjectURL(url);
-        }, 100);
-      }
-      
-      mp4Muxer = null;
-      stopRecordingFlowCleanUp();
-    } catch (err) {
-      console.error("MP4 Muxing finalize error: ", err);
-      alert("MP4 비디오 파일 작성 중 에러가 발생했습니다.");
-      stopRecordingFlowCleanUp();
-    }
-  } else {
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-      mediaRecorder.stop();
     }
   }
 }
@@ -1643,6 +2098,15 @@ function waitForMapStyleAndTiles() {
 }
 
 function stopRecordingFlowCleanUp() {
+  closeActiveWebCodecsResources();
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try {
+      mediaRecorder.stop();
+    } catch (e) {}
+  }
+  mediaRecorder = null;
+  stopActiveMediaStream();
+
   isRecording = false;
   previewBtn.disabled = false;
   recordBtn.disabled = false;
@@ -1650,7 +2114,9 @@ function stopRecordingFlowCleanUp() {
   renderingOverlay.classList.add('hidden');
   
   // Revert HTML overlay state
-  hudElevationWrapper.classList.remove('hidden');
+  if (gpxData.points.length > 0) {
+    hudElevationWrapper.classList.remove('hidden');
+  }
   
   mapViewport.classList.remove('recording-mode');
   mapViewport.style.width = '100%';
@@ -1661,29 +2127,33 @@ function stopRecordingFlowCleanUp() {
   mapViewport.style.top = '0';
   mapViewport.style.left = '0';
   
-  map.resize();
-  
-  zoomToFitRoute();
-  drawElevationChart(currentProgress);
+  if (map) {
+    map.resize();
+    if (gpxData.points.length > 0) {
+      zoomToFitRoute();
+    }
+  }
+  if (gpxData.points.length > 0) {
+    drawElevationChart(currentProgress);
+  }
 
   if (compositeCanvas && compositeCanvas.parentNode) {
     compositeCanvas.parentNode.removeChild(compositeCanvas);
     compositeCanvas = null;
   }
+  compositeCtx = null;
 }
 
 cancelRecordBtn.addEventListener('click', () => {
   abortRecording = true;
-  if (videoEncoder) {
-    try {
-      videoEncoder.close();
-    } catch (e) {}
-    videoEncoder = null;
-    mp4Muxer = null;
-  }
+  console.log('[GPX Recording] 사용자에 의해 녹화가 취소되었습니다.');
+  closeActiveWebCodecsResources();
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    mediaRecorder.stop();
+    try {
+      mediaRecorder.stop();
+    } catch (e) {}
   }
+  stopActiveMediaStream();
   stopRecordingFlowCleanUp();
 });
 
