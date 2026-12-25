@@ -10,19 +10,19 @@
   // In-memory cache for fast repeated lookups
   const memoryCache = new Map();
 
-  // Registered Elevation Profiles
+  // Registered Elevation Profiles (calibrated to RunRuun National 5m DEM)
   const PROFILES = {
     trail: {
       key: 'trail',
       name: '트레일러닝 (Trail Profile)',
       repository: 'gpx',
-      description: '트레일 전용: 공간 가우시안 필터 (Sigma 15m), 경사도 45% 제한, 데드밴드 2.0m',
+      description: '트레일 전용: 공간 가우시안 필터 (Sigma 20m), 경사도 45% 제한, 데드밴드 2.5m',
       resampleIntervalMeters: 5.0,
       maxSlopeGradient: 0.45,
-      gaussianSigmaMeters: 15.0,
-      gainGaussianSigmaMeters: 15.0,
-      deadbandMeters: 2.0,
-      hysteresisThresholdMeters: 2.0,
+      gaussianSigmaMeters: 20.0,
+      gainGaussianSigmaMeters: 20.0,
+      deadbandMeters: 2.5,
+      hysteresisThresholdMeters: 2.5,
       minChangeDistanceMeters: 10.0,
       medianWindow: 3,
       sgWindow: 9,
@@ -756,6 +756,44 @@
       }));
     },
 
+    tryFetchNational5mApi: async function (rawPoints, profileKey, options = {}) {
+      const apiBase = options.apiBaseUrl
+        || (typeof global !== 'undefined' && global.RUNRUUN_5M_API_URL)
+        || (typeof location !== 'undefined' && (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+          ? 'http://127.0.0.1:8000'
+          : null);
+      if (!apiBase || options.disable5mApi || !Array.isArray(rawPoints) || rawPoints.length < 2) {
+        return null;
+      }
+      const timeoutMs = options.apiTimeoutMs || 3000;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const coords = rawPoints.map(p => (p.ele !== null && !isNaN(p.ele) ? [p.lat, p.lon, p.ele] : [p.lat, p.lon]));
+        const resp = await fetch(`${apiBase.replace(/\/+$/, '')}/api/v1/elevation/analyze`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            coordinates: coords,
+            profileType: profileKey === 'trail' ? 'trail' : 'road',
+            demSource: 'national_5m'
+          }),
+          signal: controller ? controller.signal : undefined
+        });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+        if (!data || !Array.isArray(data.finalElevation) || data.finalElevation.length !== rawPoints.length) {
+          return null;
+        }
+        return data;
+      } catch (_err) {
+        // Mac mini offline or timeout -> silently fall back to local JS/30m pipeline
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+
     processGpx: async function (gpxText, options = {}) {
       const profileKey = detectProfileFromUrlOrName(options.url || options.filename, options.profile);
       const profile = PROFILES[profileKey] || PROFILES.road;
@@ -768,6 +806,28 @@
 
       const forceDemFetch = options.forceDemFetch || false;
       const rawPoints = this.parseGpx(gpxText);
+
+      // 0. RunRuun National 5m DEM API 우선 시도 (실패/타임아웃 시 기존 30m JS로 무중단 자동 폴백)
+      const api5m = await this.tryFetchNational5mApi(rawPoints, profileKey, options);
+      if (api5m) {
+        const displayPoints = rawPoints.map((p, idx) => ({
+          ...p,
+          ele: api5m.finalElevation[idx]
+        }));
+        const stats = this.calculateStats(displayPoints, profileKey, api5m.distance / 1000, displayPoints);
+        stats.eleGain = Math.round(api5m.dplus);
+        stats.eleLoss = Math.round(api5m.dminus);
+        const result = {
+          points: displayPoints,
+          gainPoints: displayPoints,
+          stats: stats,
+          profile: profileKey,
+          profileName: profile.name,
+          demSource: api5m.demProviderId || 'national_5m_dem'
+        };
+        setCachedResult(cacheKey, result);
+        return result;
+      }
 
       // 1. 원본 GPX 좌표 기준 실제 거리 계산 (고도 smoothing과 독립적으로 보존)
       let rawDistMeters = 0;
